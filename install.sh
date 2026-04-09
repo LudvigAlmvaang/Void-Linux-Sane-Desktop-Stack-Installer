@@ -5,8 +5,6 @@ set -e
 
 Void Linux: Sane Desktop Stack Installer
 
-GNOME + Wayland + NVIDIA + rEFInd + gaming + low latency
-
 ========================================
 
 ===== USER INPUT =====
@@ -83,7 +81,7 @@ ROOT_PASS="$3"
 
 echo "== Users =="
 echo "root:$ROOT_PASS" | chpasswd
-useradd -m -G wheel,gamemode,audio,video,input $USER_NAME
+useradd -m -G wheel,audio,video,input $USER_NAME
 echo "$USER_NAME:$USER_PASS" | chpasswd
 echo "%wheel ALL=(ALL) ALL" >> /etc/sudoers
 
@@ -93,7 +91,7 @@ xbps-reconfigure -f glibc-locales
 echo "LANG=sv_SE.UTF-8" > /etc/locale.conf
 echo "KEYMAP=sv-latin1" > /etc/vconsole.conf
 
-echo "== Update =="
+echo "== Update system =="
 xbps-install -Syu
 
 echo "== Fish shell =="
@@ -101,15 +99,15 @@ xbps-install -y fish
 chsh -s /usr/bin/fish root
 chsh -s /usr/bin/fish $USER_NAME
 
-echo "== GNOME + Wayland (ptyxis) =="
+echo "== GNOME + Wayland =="
 xbps-install -y gnome gdm ptyxis gnome-control-center gnome-keyring gvfs gvfs-mtp
 
-echo "== PipeWire low latency =="
+echo "== PipeWire audio =="
 xbps-install -y pipewire wireplumber pipewire-pulse rtkit
 
 mkdir -p /etc/pipewire/pipewire.conf.d
 
-# Default low-latency profile (balanced for gaming and general use)
+# Default low-latency profile (balanced for all use cases)
 cat << 'PIPEWIRE' > /etc/pipewire/pipewire.conf.d/low-latency.conf
 context.properties = {
     # Default audio configuration
@@ -122,15 +120,13 @@ context.properties = {
 }
 PIPEWIRE
 
-# Ultra-low-latency profile (uncomment and rename to use)
-# For users who need absolute minimum latency (streaming, rhythm games)
-# Warning: May cause crackling on weak systems
+# Ultra-low-latency profile (optional, high CPU usage)
 cat << 'PIPEWIRE_ULTRA' > /etc/pipewire/pipewire.conf.d/ultra-low-latency.conf.disabled
 context.properties = {
     # Ultra-low latency profile
     # Latency: ~1.3ms at 48kHz with 64 quantum
     # CPU usage: High (only use if you have good hardware)
-    # Note: Rename to .conf to enable
+    # To enable: rename this to ultra-low-latency.conf and disable low-latency.conf
     default.clock.rate = 48000
     default.clock.quantum = 64
     default.clock.min-quantum = 32
@@ -144,7 +140,7 @@ echo "@audio   -  memlock    unlimited" >> /etc/security/limits.conf
 echo "== Core services =="
 xbps-install -y NetworkManager udisks2 upower polkit elogind dbus
 
-echo "== Intel i915 tweak =="
+echo "== Intel GPU tweaks =="
 echo "options i915 enable_guc=3" > /etc/modprobe.d/i915.conf
 
 echo "== NVIDIA drivers =="
@@ -161,59 +157,75 @@ options nvidia NVreg_EnableS0ixPowerManagement=1
 options nvidia NVreg_EnableGpuFirmware=0
 NVIDIA
 
-echo "== Gaming stack =="
-xbps-install -y steam mesa-dri mesa-dri-32bit vulkan-loader vulkan-loader-32bit gamemode mangohud
-
-echo "== Firmware & codecs =="
+echo "== Multimedia & codecs =="
+xbps-install -y mesa-dri mesa-dri-32bit vulkan-loader vulkan-loader-32bit
 xbps-install -y linux-firmware ffmpeg libva libva-utils mesa-vdpau
 
-echo "== AppArmor =="
+echo "== Security =="
 xbps-install -y apparmor apparmor-utils
+
+echo "== Storage & snapshots =="
+xbps-install -y btrfs-progs snapper
+
+echo "== Bootloader =="
+xbps-install -y refind
 
 echo "== Enable services =="
 for svc in dbus elogind gdm NetworkManager udisksd upower pipewire wireplumber apparmor; do
-    ln -s /etc/sv/$svc /var/service
+    if [ -d "/etc/sv/$svc" ]; then
+        ln -s /etc/sv/$svc /var/service 2>/dev/null || true
+    else
+        echo "Warning: Service $svc not found in /etc/sv/"
+    fi
 done
 
-echo "== Input lag tweaks =="
-mkdir -p /home/$USER_NAME/.config/environment.d
-cat << 'INPUT' > /home/$USER_NAME/.config/environment.d/input.conf
-__GL_MaxFramesAllowed=1
-__GL_SYNC_TO_VBLANK=0
-CLUTTER_DEFAULT_FPS=144
-INPUT
+echo "== Configure Snapper snapshots =="
+snapper -c root create-config /
+snapper -c root set-config "NUMBER_CLEANUP=3" "ALLOW_USERS=$USER_NAME"
+snapper -c root create -d "Initial snapshot"
 
-echo "== Shader cache =="
-mkdir -p /home/$USER_NAME/.cache/nvidia-shaders
-cat << 'SHADER' > /home/$USER_NAME/.config/environment.d/gaming.conf
-__GL_SHADER_DISK_CACHE=1
-__GL_SHADER_DISK_CACHE_SIZE=10000000000
-__GL_SHADER_DISK_CACHE_PATH=/home/$USER_NAME/.cache/nvidia-shaders
-__GL_THREADED_OPTIMIZATIONS=1
-vblank_mode=0
-SHADER
+# Enable snapper cleanup services if available
+for svc in snapper-timeline snapper-cleanup; do
+    if [ -d "/etc/sv/$svc" ]; then
+        ln -s /etc/sv/$svc /var/service 2>/dev/null || true
+    fi
+done
 
-echo "== Steam configuration =="
-mkdir -p /home/$USER_NAME/.steam/steam/config
+echo "== Setup ZRAM swap =="
+mkdir -p /etc/sv/zram-init/{log,supervise}
 
-# Modern Steam config using environment variables (preferred)
-cat << 'STEAM_ENV' > /home/$USER_NAME/.steam/steam/user.conf
-"UserLocalConfigStore"
-{
-    "Software"
-    {
-        "Valve"
-        {
-            "Steam"
-            {
-                "LaunchOptions"    "mangohud gamemoderun %command%"
-            }
-        }
-    }
-}
-STEAM_ENV
+cat << 'ZRAM_RUN' > /etc/sv/zram-init/run
+#!/bin/sh
+exec 2>&1
 
-echo "== GNOME auto-tweaks =="
+# Wait for system startup
+sleep 2
+
+# Calculate ZRAM size (50% of RAM)
+RAM_TOTAL=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+ZRAM_SIZE=$((RAM_TOTAL/2))
+
+echo "Initializing ZRAM (size: ${ZRAM_SIZE}K)..."
+
+modprobe zram num_devices=1 || true
+echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lzo > /sys/block/zram0/comp_algorithm
+echo $((ZRAM_SIZE*1024)) > /sys/block/zram0/disksize
+mkswap /dev/zram0 2>/dev/null || true
+swapon -p 32767 /dev/zram0 2>/dev/null || true
+
+echo "ZRAM initialized"
+exec sleep 999999
+ZRAM_RUN
+
+chmod +x /etc/sv/zram-init/run
+
+echo '#!/bin/sh' > /etc/sv/zram-init/log/run
+echo 'exec chpst -u root svlogd -tt ./main' >> /etc/sv/zram-init/log/run
+chmod +x /etc/sv/zram-init/log/run
+
+ln -s /etc/sv/zram-init /var/service
+
+echo "== GNOME configuration =="
 mkdir -p /home/$USER_NAME/.config/autostart
 mkdir -p /home/$USER_NAME/.local/bin
 
@@ -223,50 +235,55 @@ Type=Application
 Exec=/home/$USER_NAME/.local/bin/gnome-firstboot-tweaks.sh
 X-GNOME-Autostart-enabled=true
 Name=GNOME Tweaks
+Hidden=false
+Autostart=true
 AUTOSTART
 
 cat << 'SCRIPT' > /home/$USER_NAME/.local/bin/gnome-firstboot-tweaks.sh
 #!/bin/bash
+CONFIG_DIR="/home/$USER_NAME/.config"
+
 sleep 5
 
-if [ ! -f ~/.config/.gnome_tweaks_done ]; then
+if [ ! -f "$CONFIG_DIR/.gnome_tweaks_done" ]; then
+    # Enable Wayland features
     gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer', 'variable-refresh-rate']"
     gsettings set org.gnome.mutter check-alive-timeout 60000
-    touch ~/.config/.gnome_tweaks_done
+    
+    # Apply mouse settings for better responsiveness
+    gsettings set org.gnome.desktop.peripherals.mouse accel-profile 'flat'
+    
+    touch "$CONFIG_DIR/.gnome_tweaks_done"
 fi
 SCRIPT
 
 chmod +x /home/$USER_NAME/.local/bin/gnome-firstboot-tweaks.sh
-
 chown -R $USER_NAME:$USER_NAME /home/$USER_NAME
 
-echo "== Snapper =="
-xbps-install -y snapper btrfs-progs
-snapper -c root create-config /
-snapper -c root set-config "NUMBER_CLEANUP=3" "ALLOW_USERS=$USER_NAME"
-snapper -c root create -d "Initial snapshot"
+echo "== Rebuild initramfs and DKMS modules =="
+xbps-reconfigure -fa
+dkms autoinstall 2>/dev/null || echo "Note: DKMS modules will be built on next reboot"
 
-echo "== ZRAM =="
-xbps-install -y zramctl
-RAM_TOTAL=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-ZRAM_SIZE=$((RAM_TOTAL/2))k
-modprobe zram num_devices=1
-echo $ZRAM_SIZE > /sys/block/zram0/disksize
-mkswap /dev/zram0
-swapon /dev/zram0
-
-echo "== rEFInd bootloader =="
-xbps-install -y refind
+echo "== Install bootloader =="
 refind-install
 
-echo "== Rebuild initramfs =="
-xbps-reconfigure -fa
-
-echo "== DONE! Reboot after exit =="
+echo "== Configuration complete =="
+echo "System is ready. Type 'exit' to exit chroot, then 'reboot' to start your new system."
 EOF
 
 chmod +x /mnt/root/configure.sh
 xchroot /mnt /root/configure.sh "$USER_NAME" "$USER_PASS" "$ROOT_PASS"
 
-echo "== INSTALL COMPLETE =="
-echo "Type: exit, then reboot"
+echo ""
+echo "========================================"
+echo "== INSTALLATION COMPLETE =="
+echo "========================================"
+echo ""
+echo "Next steps:"
+echo "  1. Type 'exit' to exit the chroot environment"
+echo "  2. Type 'reboot' to restart your system"
+echo "  3. Select 'Void Linux' from the rEFInd boot menu"
+echo "  4. Login with your user credentials"
+echo ""
+echo "First boot will take a few minutes as GNOME initializes."
+echo ""
